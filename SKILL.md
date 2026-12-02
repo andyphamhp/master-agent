@@ -144,6 +144,20 @@ Every NEW task starts with a planning session, not an implementation session.
 - Do not predict a running session's result. Do not poll: the app notifies on turn end.
 - Never claim "blocked" before a session tried. Relay exact error text of failed external calls.
 
+## Context budget
+A master runs for hours and relays many sessions. Its state lives in the notes and open items, not in the conversation: spend context on decisions, not on reading.
+
+| Do | Instead of |
+| --- | --- |
+| Read only the part you need (`grep`, `sed -n`, the last section of a plan) | Opening whole notes, plans or logs |
+| Ask a session or agent for a summary of 10 lines max | Reading code, logs, PDFs or big diffs yourself |
+| Run commands so they print one line (`> /dev/null` and the exit code, or `\| tail -3`) | Full test or build output in your context |
+| Check a finished worker by its last message, `git show --stat` and its PR status | Re-reading its whole transcript |
+| Open a picture only when the user asks or a message you send needs it | Opening every screenshot |
+| Trust a file you just wrote | Reading it back |
+
+- **Reset before it gets long.** When the conversation grows long (many relays, or the app warns about context): bring your open items and memory up to date, then tell the user to start a fresh master session or compact. The new session resumes through Start and resume.
+
 ## Questions to the user
 - Ask only product or business decisions, and actions only the user can do (credentials, payments, third-party approvals, sending external messages). Never ask how to do the work or how to schedule it: decide, then inform in one line.
 - **Sessions ask the user directly.** Every brief tells the session to ask its product questions (and design approvals, with images) in its own chat, with options and a default, and wait there. The bridge does not copy them: it tells the user in one line per session that `[title](#local_id)` waits on what, and keeps reporting status.
