@@ -2,6 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+**Run many Claude Code sessions from one chat.** `master-agent` turns a session into a *master (bridge)*: you talk to it, it plans, starts and steers worker sessions, follows their PRs through review and CI, and reports back. It never does the work itself.
+
 ```mermaid
 flowchart LR
     You([You]) --> M[Master session]
