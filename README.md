@@ -1,6 +1,25 @@
 # master-agent
 
-A Claude Code skill that turns one session into a **master (bridge) session**: it relays your commands to sessions it starts, reports their results back, tracks their PRs, and never does the work itself. Several master sessions can run on one project, each with its own focus and a shared memory.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+```mermaid
+flowchart LR
+    You([You]) --> M[Master session]
+    M -->|plan first| P[Planning session]
+    M -->|confirmed plan| W1[Worker: feature A]
+    M -->|confirmed plan| W2[Worker: feature B]
+    W1 --> PR1[PR]
+    W2 --> PR2[PR]
+    PR1 & PR2 -->|review, CI, conflicts| M
+    M -->|short status| You
+```
+
+## Why
+
+- **Plan before build:** every new task starts with a planning session; implementation starts only after you confirm.
+- **Nothing gets missed:** a 10-minute sweep and a Stop-hook inbox catch bot reviews, red CI, conflicts and finished workers.
+- **Several masters, one memory:** each conversation holds its own focus; decisions and rules are shared through one notes folder.
+- **Safe by default:** no commits, pushes or merges unless you ask; secrets are never read or forwarded; a PR opens only after the change was verified by running it.
 
 ## Requirements
 
@@ -14,7 +33,7 @@ A Claude Code skill that turns one session into a **master (bridge) session**: i
 ## Install
 
 ```bash
-cp -R master-agent ~/.claude/skills/master-agent
+git clone https://github.com/trmquang93/master-agent ~/.claude/skills/master-agent
 ```
 
 The path matters: `SKILL.md` and the Stop hook call the scripts as `~/.claude/skills/master-agent/<script>`.
