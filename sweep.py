@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Master sweep: collects the state and prints the ACTIONS this focus must take.
+
+Everything that code can decide is decided here; the master only carries out the
+printed actions (send a message, merge a docs PR, archive a session, spawn an agent).
+A focus is told about its own workers' PRs. PRs that no focus owns, and the CD alerts, go to
+the duty focus (the longest-attached live one). Each event is reported once; `--all` repeats them.
+
+Actions (one per line, tab separated: ACTION, subject, detail):
+  ROUTE          pr      bot "Not ready" or "Undecided" on the current head: send the findings to the
+                         owning session (worker=<id>, `-` when no focus owns the PR)
+  CONFLICT       pr      merge conflict: tell the owning session
+  OPEN           pr      open PR in a project without a review bot (info)
+  WAIT_BOT       pr      ready, the bot has not reviewed the current head (info)
+  DRAFT          pr      still a draft (info)
+  MERGE_DOCS     docs-pr docs PR out of draft: the master merges it (gh pr merge N --squash)
+  MERGED         pr      merged since the last sweep; says whether a deploy is expected
+  DEPLOYED       pr      its commit is live on staging and production
+  ARCHIVE_READY  pr      merged, deployed if needed, worktree clean, evidence copied: archive the session
+  DIRTY          pr      merged but its worktree has uncommitted files: ask the session
+  EVIDENCE       pr      evidence folders copied to the main checkout
+  CD_ALERT       cd      paused, failed run, or the poller is silent (duty only)
+  WAIT           name    a refused start still waits for the user (info)
+  AGENT          name    Away mode: the user has not written for 2 sweeps; start the pending brief
+                         as a background agent now, then `pending-start.py agent-start`
+  REDISPATCH     name    Away mode: the process hosting a background agent is gone (restart);
+                         start a new agent from the branch and the handoff note, then agent-start
+  RUNNING / AWAY         info: recorded agents that are alive, and the Away flag
+  NO_CHANGE              nothing to do
+  QUIET                  also printed when this focus has nothing open at all (no open PR, nothing
+                         waiting on CD, no pending start or agent, and for the duty focus CD idle):
+                         input for `bridge-inbox.py quiet`
+  --- focus <id> duty=yes|no    last line
+
+Usage: sweep.py --notes N [--all] [--init]       (--init: treat merged PRs as already handled)
+<notes>/config.json: repo (required); optional docs (docs repo), bot (review bot login),
+cd_host + cd_command (run over ssh, prints the CD status; both or none), deploy_prefixes
+(paths whose merge deploys), evidence_dir (default qa/evidence).
+State: <notes>/focus/<id>/state/sweep-state.json, <notes>/state/duty-sweep-state.json.
+"""
+import argparse
+import contextlib
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True  # keep the skill folder clean
+import bridge_common as common  # noqa: E402
+import focus  # noqa: E402
+
+POLL_MAX_AGE_S = 300
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def run(cmd, cwd=None, timeout=90):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return 1, "", str(e)
+
+
+def gh_json(args, cwd):
+    code, out, err = run(["gh"] + args, cwd=cwd)
+    if code != 0:
+        raise RuntimeError(f"gh {' '.join(args[:3])}: {err or out}")
+    return json.loads(out or "[]")
+
+
+def load_state(path):
+    """(state, True when there was none yet)."""
+    state = common.load_json(path, None)
+    fresh = state is None
+    state = state or {}
+    state.setdefault("routed", {})      # pr -> review sha already routed
+    state.setdefault("conflict", {})    # pr -> head sha already reported
+    state.setdefault("merged", {})      # pr -> {sha, deploy, deployed, closed}
+    state.setdefault("docs", {})        # docs pr -> reported
+    state.setdefault("cd_alert", "")
+    return state, fresh
+
+
+def worktrees(repo):
+    """branch name -> worktree path"""
+    _, out, _ = run(["git", "worktree", "list", "--porcelain"], cwd=repo)
+    result, path = {}, None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            path = line[9:]
+        elif line.startswith("branch refs/heads/") and path:
+            result[line[18:]] = path
+    return result
+
+
+def find_owner(records, repo, number, branch="", tree="", key="prs"):
+    """(focus id, worker) of a PR: by its number, then its branch, then its worktree.
+    Current workers come before removed ones. (None, None) when nobody owns it."""
+    held = [(r["id"], w) for r in records.values() for w in r["workers"]]
+    held += [(r["id"], w) for r in records.values() for w in r.get("past_work", [])]
+    # The main checkout is shared, so being in it says nothing about who owns a branch.
+    tree = os.path.realpath(tree) if tree else ""
+    if tree == os.path.realpath(repo):
+        tree = ""
+    tests = [lambda w: number in w.get(key, [])]
+    if branch:
+        tests.append(lambda w: w.get("branch") == branch)
+    if tree:
+        tests.append(lambda w: bool(w.get("worktree")) and os.path.realpath(w["worktree"]) == tree)
+    for matches in tests:
+        for fid, worker in held:
+            if matches(worker):
+                return fid, worker
+    return None, None
+
+
+def bot_review(pr, bot):
+    """(verdict, sha, first lines) of the bot's last review, or None."""
+    reviews = [r for r in pr.get("reviews", []) if (r.get("author") or {}).get("login") == bot]
+    if not reviews:
+        return None
+    body = reviews[-1].get("body") or ""
+    sha = ""
+    marker = "pr-reviewer:sha="
+    if marker in body:
+        sha = body.split(marker, 1)[1][:40].strip(" ->")
+    # "Undecided, a maintainer needs to look" is not a pass: the bot will not merge it, so it
+    # is routed like "Not ready" (otherwise it would be reported as clean).
+    verdict = "NOT_READY" if ("Not ready" in body or "Undecided" in body) else "READY"
+    text = body.split("<!--", 1)[0].strip()
+    return verdict, sha, text
+
+
+def cd_status(host, command):
+    code, out, err = run(["ssh", "-o", "ConnectTimeout=15", host, command])
+    if code != 0:
+        return None, err or out
+    info = {}
+    for line in out.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            info[key.strip()] = value.strip()
+    return info, out
+
+
+def cd_problem(cd, cd_raw, host):
+    if cd is None:
+        return f"cannot reach {host}: {cd_raw[:120]}"
+    problems = []
+    if not cd.get("paused", "no").startswith("no"):
+        problems.append("CD is paused")
+    last = cd.get("last run", "")
+    if "result=" in last and "result=ok" not in last and "result=running" not in last:
+        problems.append("last run failed: " + last)
+    poll = cd.get("last poll", "")
+    try:
+        stamp = datetime.datetime.strptime(poll.split()[0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        age = (datetime.datetime.now(datetime.timezone.utc) - stamp).total_seconds()
+        if age > POLL_MAX_AGE_S:
+            problems.append(f"poller silent for {int(age)} s")
+    except (ValueError, IndexError):
+        problems.append("cannot read the last poll time: " + poll)
+    return "; ".join(problems)
+
+
+def live_sha(value):
+    # "d2802d6be45a (live d2802d6be45a)" -> the live sha
+    if "(live " in value:
+        return value.split("(live ", 1)[1].rstrip(")").strip()
+    return value.split()[0] if value else ""
+
+
+def is_ancestor(repo, sha, tip):
+    if not sha or not tip:
+        return False
+    code, _, _ = run(["git", "merge-base", "--is-ancestor", sha, tip], cwd=repo)
+    return code == 0
+
+
+def copy_evidence(repo, worktree, folder):
+    """Copy evidence folders the main checkout lacks or that changed; returns names."""
+    src = os.path.join(worktree, folder)
+    dst = os.path.join(repo, folder)
+    if not os.path.isdir(src) or os.path.realpath(worktree) == os.path.realpath(repo):
+        return []
+    copied = []
+    for name in sorted(os.listdir(src)):
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        if not os.path.isdir(s):
+            continue
+        s_count = sum(len(f) for _, _, f in os.walk(s))
+        d_count = sum(len(f) for _, _, f in os.walk(d)) if os.path.isdir(d) else -1
+        if s_count > d_count:
+            shutil.copytree(s, d, dirs_exist_ok=True)
+            copied.append(f"{name} ({s_count} files)")
+    return copied
+
+
+class Sweep:
+    def __init__(self, a, notes, config, records, fid, duty):
+        self.show_all, self.init = a.all, a.init
+        self.notes, self.records, self.fid, self.duty = notes, records, fid, duty
+        self.repo = config["repo"]
+        self.docs = config.get("docs")
+        self.bot = config.get("bot")
+        self.cd_host, self.cd_command = config.get("cd_host"), config.get("cd_command")
+        self.cd_configured = bool(self.cd_host and self.cd_command)
+        self.prefixes = tuple(config.get("deploy_prefixes") or ())
+        self.evidence = config.get("evidence_dir") or "qa/evidence"
+        self.actions, self.infos = [], []
+        self.mine_path = os.path.join(notes, "focus", fid, "state", "sweep-state.json")
+        self.duty_path = os.path.join(notes, "state", "duty-sweep-state.json")
+
+    def state_for(self, owner):
+        """Where a PR's progress is recorded, or None when it is another focus's business."""
+        if owner == self.fid:
+            return self.mine
+        if owner is None and self.duty:
+            return self.unowned
+        return None
+
+    def run(self):
+        self.mine, _ = load_state(self.mine_path)
+        self.unowned, self.unowned_fresh = load_state(self.duty_path) if self.duty else (None, False)
+        run(["git", "fetch", "-q", "origin"], cwd=self.repo)
+        trees = worktrees(self.repo)
+        self.open_prs(trees)
+        if self.docs:
+            self.docs_prs()
+        cd, cd_raw = cd_status(self.cd_host, self.cd_command) if self.cd_configured else (None, "")
+        staging = live_sha(cd.get("staging", "")) if cd else ""
+        production = live_sha(cd.get("production", "")) if cd else ""
+        self.merged_prs(trees, staging, production)
+        if self.duty and self.cd_configured:
+            alert = cd_problem(cd, cd_raw, self.cd_host)
+            if alert and (self.show_all or alert != self.unowned["cd_alert"]):
+                self.actions.append(("CD_ALERT", "cd", alert))
+            self.unowned["cd_alert"] = alert
+        self.pending_starts()
+        common.write_json(self.mine_path, self.mine)
+        if self.duty:
+            common.write_json(self.duty_path, self.unowned)
+        self.report(cd, staging, production)
+
+    def open_prs(self, trees):
+        fields = "number,title,isDraft,mergeable,headRefName,headRefOid,reviews"
+        for pr in gh_json(["pr", "list", "--state", "open", "--json", fields], self.repo):
+            n, head, branch = str(pr["number"]), pr["headRefOid"], pr["headRefName"]
+            owner, worker = find_owner(self.records, self.repo, pr["number"], branch, trees.get(branch, ""))
+            state = self.state_for(owner)
+            if state is None:
+                continue
+            who = f"worker={worker['id'] if worker else '-'}"
+            tree = trees.get(branch, "worktree unknown")
+            label = f"#{n} {pr['title'][:70]}"
+            if pr.get("mergeable") == "CONFLICTING" and (self.show_all or state["conflict"].get(n) != head):
+                self.actions.append(("CONFLICT", label, f"{who} head {head[:8]} | {tree}"))
+                state["conflict"][n] = head
+            if pr["isDraft"]:
+                self.infos.append(("DRAFT", label, tree))
+                continue
+            if not self.bot:
+                self.infos.append(("OPEN", label, tree))
+                continue
+            review = bot_review(pr, self.bot)
+            if review is None or (review[1] and not head.startswith(review[1][:8]) and not review[1].startswith(head[:8])):
+                self.infos.append(("WAIT_BOT", label, f"head {head[:8]}"))
+            elif review[0] == "NOT_READY":
+                if self.show_all or state["routed"].get(n) != review[1]:
+                    self.actions.append(("ROUTE", label, f"{who} {tree}\n{review[2]}"))
+                    state["routed"][n] = review[1]
+            else:
+                self.infos.append(("WAIT_BOT", label, "bot review is clean, waiting for the auto-merge"))
+
+    def docs_prs(self):
+        for pr in gh_json(["pr", "list", "--state", "open", "--json", "number,title,isDraft,mergeable"], self.docs):
+            n, label = str(pr["number"]), f"docs#{pr['number']} {pr['title'][:70]}"
+            owner, _ = find_owner(self.records, self.repo, pr["number"], key="docs_prs")
+            state = self.state_for(owner)
+            if state is None:
+                continue
+            if pr["isDraft"]:
+                self.infos.append(("DRAFT", label, ""))
+            elif self.show_all or not state["docs"].get(n):
+                self.actions.append(("MERGE_DOCS", label, f"mergeable={pr.get('mergeable')}; a spec that leads "
+                                     "merges now, a guide for a code change merges after its code PR"))
+                state["docs"][n] = True
+
+    def merged_prs(self, trees, staging, production):
+        merged = gh_json(["pr", "list", "--state", "merged", "--limit", "20", "--json",
+                          "number,title,mergeCommit,headRefName"], self.repo)
+        for pr in merged:
+            n, branch = str(pr["number"]), pr["headRefName"]
+            sha = (pr.get("mergeCommit") or {}).get("oid", "")
+            label = f"#{n} {pr['title'][:70]}"
+            owner, _ = find_owner(self.records, self.repo, pr["number"], branch, trees.get(branch, ""))
+            if owner is None and not self.mine["merged"].get(n, {"closed": True}).get("closed"):
+                owner = self.fid  # already following it, e.g. state moved over from a single bridge
+            state = self.state_for(owner)
+            if state is None:
+                continue
+            entry = state["merged"].get(n)
+            if entry is None:
+                # Old merges nobody owns are not news; this focus's own always are.
+                if self.init or (owner is None and self.unowned_fresh):
+                    state["merged"][n] = {"sha": sha, "deploy": False, "deployed": True, "closed": True}
+                    continue
+                deploy = False
+                if self.cd_configured and self.prefixes:
+                    files = gh_json(["pr", "view", n, "--json", "files"], self.repo).get("files", [])
+                    deploy = any(f["path"].startswith(self.prefixes) for f in files)
+                entry = {"sha": sha, "deploy": deploy, "deployed": not deploy, "closed": False, "branch": branch}
+                state["merged"][n] = entry
+                self.actions.append(("MERGED", label, f"{sha[:8]} | " + (
+                    "deploy expected (staging then production)" if deploy else "no deploy expected")))
+            if entry.get("closed"):
+                continue
+            if entry["deploy"] and not entry["deployed"]:
+                if is_ancestor(self.repo, entry["sha"], staging) and is_ancestor(self.repo, entry["sha"], production):
+                    entry["deployed"] = True
+                    self.actions.append(("DEPLOYED", label, f"staging {staging[:8]}, production {production[:8]}"))
+                else:
+                    self.infos.append(("WAIT_CD", label, f"staging {staging[:8]}, production {production[:8]}"))
+                    continue
+            tree = trees.get(entry.get("branch", ""))
+            if tree:
+                copied = copy_evidence(self.repo, tree, self.evidence)
+                if copied:
+                    self.actions.append(("EVIDENCE", label, f"copied to {self.evidence}: " + ", ".join(copied)))
+                _, dirty, _ = run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree)
+                if dirty:
+                    self.actions.append(("DIRTY", label, f"{tree}: {len(dirty.splitlines())} uncommitted file(s)"))
+                    continue
+            self.actions.append(("ARCHIVE_READY", label,
+                                 tree or "worktree not found (branch switched or already archived)"))
+            entry["closed"] = True
+
+    def pending_starts(self):
+        """Refused starts of this focus (session vs agent)."""
+        code, out, err = run([sys.executable, "-I", os.path.join(HERE, "pending-start.py"),
+                              "--notes", self.notes, "tick"], timeout=30)
+        if code != 0:
+            self.actions.append(("CD_ALERT", "pending-start", err or out))
+            return
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if not parts:
+                continue
+            kind, subject, detail = parts[0], (parts[1] if len(parts) > 1 else ""), (parts[2] if len(parts) > 2 else "")
+            if kind in ("AGENT", "REDISPATCH"):
+                # Away mode: the user has not written for 2 sweeps (AGENT), or the process
+                # that hosted a background agent is gone (REDISPATCH). Printed on every sweep
+                # until the master records it (pending-start.py agent-start / agent-done).
+                self.actions.append((kind, subject, detail))
+            elif kind in ("WAIT", "RUNNING", "AWAY"):
+                self.infos.append((kind, subject, detail))
+
+    def report(self, cd, staging, production):
+        for action in self.actions:
+            print("\t".join(action))
+        if not self.actions:
+            print("NO_CHANGE")
+        if self.infos:
+            print("--- waiting (no action) ---")
+            for info in self.infos:
+                print("\t".join(info))
+        if cd:
+            print(f"--- cd: staging {staging[:8]} production {production[:8]} running={cd.get('running', '?')}")
+        # Nothing open for this focus. The Away flag alone is not work: Away with nothing pending
+        # and no agent is quiet too.
+        waiting = [i for i in self.infos if i[0] != "AWAY"]
+        cd_idle = not (self.duty and self.cd_configured) or bool(cd and str(cd.get("running", "")).startswith("no"))
+        if not self.actions and not waiting and cd_idle:
+            print("QUIET")
+        print(f"--- focus {self.fid} duty={'yes' if self.duty else 'no'}")
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--notes", required=True)
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--init", action="store_true")
+    a = parser.parse_args(argv)
+    notes = os.path.realpath(a.notes)
+    me = common.identity()
+    with common.locked(os.path.join(notes, "state", "focus.lock")):
+        records = focus.load_all(notes)
+        mine = focus.my_focus(records, me)
+        focus.touch(mine, me)  # a sweep is a heartbeat
+        focus.save(notes, mine)
+        # None: every live focus stopped watching, so whoever sweeps takes care of the rest.
+        duty = focus.duty_focus(records) in (None, mine["id"])
+    config = common.ensure_config(notes)
+    # Two sessions may both believe they hold the duty while it changes hands.
+    lock = common.locked(os.path.join(notes, "state", "duty-sweep.lock")) if duty else contextlib.nullcontext()
+    with lock:
+        Sweep(a, notes, config, records, mine["id"], duty).run()
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except common.BridgeError as e:
+        print(f"ERROR\t{e}")
+        sys.exit(2)
+    except RuntimeError as e:
+        print(f"CD_ALERT\tsweep\t{e}")
+        sys.exit(1)

@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Focuses: one master session's share of a project (its workers, claims, open items and state).
+
+A focus outlives its session. Layout: <notes>/focus/<id>/{focus.json, open-items.md, briefs/, state/}.
+
+Commands (all take --notes N; --sessions is the JSON array from
+`list_sessions {"include_archived": true, "limit": 200}`, a file or `-` for stdin)
+  join [--title T] [--new] [--sessions F]   at start. Prints MINE (already attached), or the focuses and
+                                            ASK <ids> when unattended ones have open work (nothing is
+                                            created: attach one, or repeat with --new), or CREATED <id>
+  list [--sessions F]                       FOCUS id status title items= workers= heartbeat=
+                                            status: live | closed | released | unseen
+  attach ID [--force] [--sessions F]        take over a focus; prints its WORKER lines
+  own --worker SID [--name N] [--worktree P] [--branch B] [--pr N]... [--docs-pr N]... [--remove]
+                                            a removed worker's PRs stay with the focus (past_work)
+  move --worker SID --to ID                 hand a worker and its claims to another focus
+  claim --name N --path P [--path P]...     before starting a writer: record what it will edit (N is the
+                                            session name). OVERLAP focus holder their-path your-path,
+                                            then USE_WORKTREE: warns, never blocks
+  release --name N | --worker SID           the claim is over (PR merged, worker archived, start failed)
+  heartbeat                                 refresh; prints TAKEN_OVER when another session has the focus
+  duty                                      DUTY <id> mine=yes|no | NO_DUTY: the longest-attached live
+                                            focus, which handles what no focus owns
+
+Refusals print `ERROR <reason>` and exit 2.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import sys
+import unicodedata
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True  # keep the skill folder clean
+import bridge_common as common  # noqa: E402
+
+LEGACY_STATE = ("sweep-state.json", "reports-seen.json", "pending-starts.json", "agent-ledger.json",
+                "away-state.json", "inbox.jsonl", "inbox.offset", "quiet-count")
+FOCUS_ID = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+
+def out(*fields):
+    print("\t".join(str(f) for f in fields))
+
+
+# -- records ----------------------------------------------------------------
+def record_path(notes, fid):
+    if not FOCUS_ID.fullmatch(fid):
+        raise common.BridgeError(f"not a focus id: {fid}")
+    return os.path.join(notes, "focus", fid, "focus.json")
+
+
+def load_all(notes):
+    records = {}
+    for path in sorted(glob.glob(os.path.join(glob.escape(notes), "focus", "*", "focus.json"))):
+        record = common.load_json(path, None)
+        records[record["id"]] = record
+    return records
+
+
+def save(notes, record):
+    common.write_json(record_path(notes, record["id"]), record)
+
+
+def make_folders(notes, fid):
+    for sub in ("briefs", "state"):
+        os.makedirs(os.path.join(notes, "focus", fid, sub), exist_ok=True)
+
+
+def new_session(me):
+    stamp = common.now_iso()
+    return {**me, "attached": stamp, "heartbeat": stamp}
+
+
+def held_by(records, host):
+    return next((r for r in records.values() if r["session"] and r["session"]["host"] == host), None)
+
+
+def taken_from(records, host):
+    return [r for r in records.values() if any(p["host"] == host for p in r["past_sessions"])]
+
+
+def release(record):
+    if record["session"]:
+        record["past_sessions"] = [p for p in record["past_sessions"] if p["host"] != record["session"]["host"]]
+        record["past_sessions"].append(record["session"])
+        record["session"] = None
+
+
+def touch(record, me):
+    record["session"].update(cli=me["cli"], app=me["app"], heartbeat=common.now_iso())
+
+
+def owner_of(records, worker):
+    return next((r for r in records.values() if any(w["id"] == worker for w in r["workers"])), None)
+
+
+# -- status -----------------------------------------------------------------
+def read_sessions(source):
+    """{sessionId: archived} from list_sessions JSON, or None when not given."""
+    if source is None:
+        return None
+    try:
+        if source == "-":
+            text = sys.stdin.read()
+        else:
+            with open(source) as f:
+                text = f.read()
+        return {s["sessionId"]: bool(s.get("isArchived")) for s in json.loads(text)}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise common.BridgeError(f"--sessions is not the list_sessions JSON array: {e}")
+
+
+def status_of(record, listed, me):
+    session = record["session"]
+    if not session:
+        return "released"
+    if session["host"] == me["host"]:
+        return "live"  # list_sessions leaves out the session that calls it
+    if listed is not None and session["app"] == me["app"] and session["host"] in listed:
+        return "closed" if listed[session["host"]] else "live"
+    return "unseen"  # no list, another app, or not in the list
+
+
+def is_stale(record):
+    return common.age_seconds(record["session"]["heartbeat"]) > common.HEARTBEAT_STALE_S
+
+
+def unattended(record, status):
+    return status in ("released", "closed") or (status == "unseen" and is_stale(record))
+
+
+def open_items(notes, fid):
+    """Open entries of a focus: table rows (without headers) and unticked tasks."""
+    try:
+        with open(os.path.join(notes, "focus", fid, "open-items.md")) as f:
+            lines = [line.strip() for line in f]
+    except FileNotFoundError:
+        return 0
+    count, in_body = 0, False
+    for line in lines:
+        if line.startswith("|"):
+            if re.fullmatch(r"\|[\s:|-]+\|?", line) and "-" in line:
+                in_body = True
+            elif in_body and line.strip("| "):
+                count += 1
+        else:
+            in_body = False
+            if line.startswith("- [ ]"):
+                count += 1
+    return count
+
+
+def describe(notes, record, status):
+    beat = record["session"]["heartbeat"] if record["session"] else None
+    ago = f"{int(common.age_seconds(beat) // 60)}m" if beat else "-"
+    out("FOCUS", record["id"], status, record["title"], f"items={open_items(notes, record['id'])}",
+        f"workers={len(record['workers'])}", f"heartbeat={ago}")
+
+
+def duty_focus(records):
+    """Who handles what nobody owns: the longest-attached session that is live and still watching."""
+    live = [r for r in records.values() if r["session"] and not is_stale(r) and not r["session"].get("off")]
+    return min(live, key=lambda r: (r["session"]["attached"], r["id"]))["id"] if live else None
+
+
+# -- migration ----------------------------------------------------------------
+def migrate(notes):
+    """Move a single-bridge notes folder into focus `main`, after backing it up. Runs once."""
+    legacy = [p for p in ["open-items.md"] + [os.path.join("state", n) for n in LEGACY_STATE]
+              if os.path.isfile(os.path.join(notes, p))]
+    if not legacy:
+        return
+    if os.path.isfile(record_path(notes, "main")):
+        out("LEGACY_FILES", "written after the migration (is an old bridge still running?)", ", ".join(legacy))
+        return
+    here = os.path.realpath(notes)
+    for entry in common.load_json(common.registry_path(), {}).get("bridges", []):
+        if not entry.get("focus") and os.path.realpath(entry.get("notes", "")) == here:
+            raise common.BridgeError("LEGACY_BRIDGE still registered for these notes: stop it and unregister first")
+
+    stamp = common.now().strftime("%Y%m%d-%H%M%S")
+    backup = os.path.join(notes, "archive", f"pre-focus-{stamp}")
+    main = os.path.join(notes, "focus", "main")
+    make_folders(notes, "main")
+    for path in legacy:
+        for target in (backup, main):
+            os.makedirs(os.path.dirname(os.path.join(target, path)), exist_ok=True)
+            shutil.copy2(os.path.join(notes, path), os.path.join(target, path))
+    # The sessions the old bridge was reading reports from are its workers.
+    seen = common.load_json(os.path.join(notes, "state", "reports-seen.json"), {})
+    workers = [{"id": sid, "name": "", "worktree": "", "branch": "", "prs": [], "app": None} for sid in seen]
+    # The originals are removed last, so an interrupted run loses nothing.
+    save(notes, {"id": "main", "title": "Previous bridge", "session": None, "past_sessions": [],
+                 "workers": workers, "claims": []})
+    for path in legacy:
+        os.remove(os.path.join(notes, path))
+    out("MIGRATED", "main", f"{len(legacy)} file(s), backup in {backup}")
+
+
+# -- commands ----------------------------------------------------------------
+def cmd_join(a, notes, me):
+    listed = read_sessions(a.sessions)
+    common.ensure_config(notes)
+    migrate(notes)
+    records = load_all(notes)
+    mine = held_by(records, me["host"])
+    if mine:
+        touch(mine, me)
+        save(notes, mine)
+        out("MINE", mine["id"], mine["title"])
+        return
+    lost = taken_from(records, me["host"])
+    for record in lost:
+        holder = record["session"]["host"] if record["session"] else "-"
+        out("TAKEN_OVER", record["id"], f"by={holder}")
+    waiting = []
+    for record in records.values():
+        status = status_of(record, listed, me)
+        describe(notes, record, status)
+        if unattended(record, status) and (record["workers"] or open_items(notes, record["id"])):
+            waiting.append(record["id"])
+    if (waiting or lost) and not a.new:
+        out("ASK", ",".join(waiting) or "-", "attach one, or join again with --new --title")
+        return
+    if not a.title:
+        out("NEW_NEEDS_TITLE")
+        return
+    create(notes, records, me, a.title)
+
+
+def create(notes, records, me, title):
+    ascii_title = unicodedata.normalize("NFKD", title.replace("đ", "d").replace("Đ", "D"))
+    ascii_title = ascii_title.encode("ascii", "ignore").decode().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_title)[:24].strip("-") or "focus"
+    tail = re.sub(r"[^a-z0-9]", "", me["host"].lower().removeprefix("local_")) or "0000"
+    size = 4
+    fid = f"{slug}-{tail[:size]}"
+    while fid in records:
+        size += 1
+        fid = f"{slug}-{tail[:size]}" if size <= len(tail) else f"{slug}-{tail}-{size}"
+    make_folders(notes, fid)
+    with open(os.path.join(notes, "focus", fid, "open-items.md"), "a") as f:
+        f.write(f"# Open items: {title}\n")
+    save(notes, {"id": fid, "title": title, "session": new_session(me), "past_sessions": [],
+                 "workers": [], "claims": []})
+    out("CREATED", fid, title)
+
+
+def cmd_list(a, notes, me):
+    listed = read_sessions(a.sessions)
+    for record in load_all(notes).values():
+        describe(notes, record, status_of(record, listed, me))
+
+
+def cmd_attach(a, notes, me):
+    listed = read_sessions(a.sessions)
+    record_path(notes, a.id)  # validates the id
+    records = load_all(notes)
+    target = records.get(a.id)
+    if not target:
+        raise common.BridgeError(f"no such focus: {a.id}")
+    if not (target["session"] and target["session"]["host"] == me["host"]):
+        status = status_of(target, listed, me)
+        if not a.force and not unattended(target, status):
+            raise common.BridgeError(f"{a.id} is {status} (session {target['session']['host']}); "
+                                     "--force only if the user says to take it over")
+        for record in records.values():  # one session holds one focus
+            if record is not target and record["session"] and record["session"]["host"] == me["host"]:
+                release(record)
+                save(notes, record)
+        release(target)
+        target["past_sessions"] = [p for p in target["past_sessions"] if p["host"] != me["host"]]
+        target["session"] = new_session(me)
+    else:
+        touch(target, me)
+    save(notes, target)
+    out("ATTACHED", target["id"], target["title"])
+    if any(w["app"] not in (None, me["app"]) for w in target["workers"]):
+        out("OTHER_APP", "workers of another app cannot be read or messaged: start a new worker from the branch")
+    for w in target["workers"]:
+        out("WORKER", w["id"], w["name"], w["branch"], f"app={w['app'] or 'unknown'}",
+            f"prs={','.join(map(str, w['prs']))}", w["worktree"])
+
+
+def my_focus(records, me):
+    mine = held_by(records, me["host"])
+    if mine:
+        return mine
+    lost = taken_from(records, me["host"])
+    if lost:
+        raise common.BridgeError(f"TAKEN_OVER: {lost[0]['id']} belongs to another session now")
+    raise common.BridgeError("NOT_ATTACHED: run join first")
+
+
+# -- claims -----------------------------------------------------------------
+def claim_path(raw, repo):
+    """A repo-relative folder or file; a wildcard cuts the path at the folder before it."""
+    path = raw.strip()
+    if not path:
+        raise common.BridgeError("empty --path")
+    if os.path.isabs(path):
+        relative = os.path.relpath(os.path.realpath(path), os.path.realpath(repo))
+        if relative != ".." and not relative.startswith("../"):
+            path = relative
+    kept = []
+    for part in os.path.normpath(path).split("/"):
+        if "*" in part or "?" in part:
+            break
+        if part not in ("", "."):
+            kept.append(part)
+    joined = "/".join(kept)
+    return ("/" + joined if os.path.isabs(path) else joined) or "."
+
+
+def overlaps(one, other):
+    one, other = one.casefold(), other.casefold()  # the Mac's file system ignores case
+    return "." in (one, other) or one == other or one.startswith(other + "/") or other.startswith(one + "/")
+
+
+def cmd_claim(a, notes, me):
+    records = load_all(notes)
+    mine = my_focus(records, me)
+    repo = common.ensure_config(notes)["repo"]
+    wanted = list(dict.fromkeys(claim_path(p, repo) for p in a.path))
+    claim = next((c for c in mine["claims"] if c["name"] == a.name), None)
+    found = [(r["id"], c["name"] or c["worker"], theirs, ours)
+             for r in records.values() for c in r["claims"] if c is not claim
+             for theirs in c["paths"] for ours in wanted if overlaps(theirs, ours)]
+    if not claim:
+        worker = next((w["id"] for w in mine["workers"] if w["name"] == a.name), "")
+        claim = {"name": a.name, "worker": worker, "paths": []}
+        mine["claims"].append(claim)
+    claim["paths"] = list(dict.fromkeys(claim["paths"] + wanted))
+    touch(mine, me)
+    save(notes, mine)
+    out("CLAIMED", a.name, ",".join(wanted))
+    for line in found:
+        out("OVERLAP", *line)
+    if found:
+        out("USE_WORKTREE", "tell the user; start it with use_worktree true and name the other worker in the brief")
+
+
+def cmd_release(a, notes, me):
+    mine = my_focus(load_all(notes), me)
+    key, value = ("name", a.name) if a.name else ("worker", a.worker)
+    kept = [c for c in mine["claims"] if c[key] != value]
+    if len(kept) == len(mine["claims"]):
+        raise common.BridgeError(f"no claim with {key} {value} in {mine['id']}")
+    mine["claims"] = kept
+    touch(mine, me)
+    save(notes, mine)
+    out("RELEASED", value, mine["id"])
+
+
+def deliver_early_stop(notes, records, mine, worker):
+    """A short worker can end its turn before its ownership is recorded. The hook then gave that
+    stop to the duty focus; print the latest one, and queue it for the user unless the user is
+    the duty focus (it is in that inbox already, as UNOWNED)."""
+    early, queued = None, False
+    for fid in records:
+        try:
+            with open(os.path.join(notes, "focus", fid, "state", "inbox.jsonl"), encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("type") == "unowned" and event.get("host") == worker \
+                    and (not early or event.get("ts", "") >= early.get("ts", "")):
+                early, queued = event, fid == mine["id"]
+    if early:
+        if not queued:
+            common.append_line(os.path.join(notes, "focus", mine["id"], "state", "inbox.jsonl"),
+                               {**early, "type": "stop"})
+        out("EARLIER_STOP", worker, early.get("ts", ""), early.get("text", ""))
+
+
+def cmd_own(a, notes, me):
+    records = load_all(notes)
+    mine = my_focus(records, me)
+    other = owner_of(records, a.worker)
+    if other and other is not mine:
+        raise common.BridgeError(f"{a.worker} is owned by focus {other['id']}; use move")
+    worker = next((w for w in mine["workers"] if w["id"] == a.worker), None)
+    new = not worker and not a.remove
+    if a.remove:
+        if worker:  # its PRs may merge or deploy after the session is archived
+            mine.setdefault("past_work", []).append(worker)
+        mine["workers"] = [w for w in mine["workers"] if w["id"] != a.worker]
+        mine["claims"] = [c for c in mine["claims"] if c.get("worker") != a.worker]
+    else:
+        if not worker:
+            worker = {"id": a.worker, "name": "", "worktree": "", "branch": "", "prs": [], "app": me["app"]}
+            mine["workers"].append(worker)
+        for key in ("name", "worktree", "branch"):
+            if getattr(a, key) is not None:
+                worker[key] = getattr(a, key)
+        worker["prs"] = sorted(set(worker["prs"]) | set(a.pr or []))
+        if a.docs_pr:
+            worker["docs_prs"] = sorted(set(worker.get("docs_prs", [])) | set(a.docs_pr))
+        for claim in mine["claims"]:  # claimed by name before the session existed
+            if worker["name"] and claim["name"] == worker["name"] and not claim["worker"]:
+                claim["worker"] = a.worker
+    touch(mine, me)
+    save(notes, mine)
+    out("REMOVED" if a.remove else "OWNED", a.worker, mine["id"])
+    if new:
+        deliver_early_stop(notes, records, mine, a.worker)
+
+
+def cmd_move(a, notes, me):
+    record_path(notes, a.to)  # validates the id
+    records = load_all(notes)
+    source, target = owner_of(records, a.worker), records.get(a.to)
+    if not source:
+        raise common.BridgeError(f"no focus owns {a.worker}")
+    if not target:
+        raise common.BridgeError(f"no such focus: {a.to}")
+    if source is not target:
+        for key, field in (("workers", "id"), ("claims", "worker")):
+            target[key] += [x for x in source[key] if x.get(field) == a.worker]
+            source[key] = [x for x in source[key] if x.get(field) != a.worker]
+        save(notes, target)  # first, so an interrupted move never leaves the worker unowned
+        save(notes, source)
+    out("MOVED", a.worker, source["id"], target["id"])
+
+
+def cmd_heartbeat(a, notes, me):
+    records = load_all(notes)
+    mine = held_by(records, me["host"])
+    if mine:
+        touch(mine, me)
+        save(notes, mine)
+        out("HEARTBEAT", mine["id"])
+        return
+    for record in taken_from(records, me["host"]):
+        holder = record["session"]["host"] if record["session"] else "-"
+        out("TAKEN_OVER", record["id"], f"by={holder}")
+        return
+    out("NOT_ATTACHED")
+
+
+def cmd_duty(a, notes, me):
+    records = load_all(notes)
+    duty = duty_focus(records)
+    if not duty:
+        out("NO_DUTY")
+        return
+    out("DUTY", duty, "mine=" + ("yes" if records[duty]["session"]["host"] == me["host"] else "no"))
+
+
+def main(argv):
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--notes", required=True)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def command(name, func):
+        p = sub.add_parser(name, parents=[shared])
+        p.set_defaults(func=func)
+        return p
+
+    join = command("join", cmd_join)
+    join.add_argument("--title")
+    join.add_argument("--new", action="store_true")
+    join.add_argument("--sessions")
+    command("list", cmd_list).add_argument("--sessions")
+    attach = command("attach", cmd_attach)
+    attach.add_argument("id")
+    attach.add_argument("--force", action="store_true")
+    attach.add_argument("--sessions")
+    own = command("own", cmd_own)
+    own.add_argument("--worker", required=True)
+    for flag in ("--name", "--worktree", "--branch"):
+        own.add_argument(flag)
+    own.add_argument("--pr", type=int, action="append")
+    own.add_argument("--docs-pr", type=int, action="append")
+    own.add_argument("--remove", action="store_true")
+    move = command("move", cmd_move)
+    move.add_argument("--worker", required=True)
+    move.add_argument("--to", required=True)
+    claim = command("claim", cmd_claim)
+    claim.add_argument("--name", required=True)
+    claim.add_argument("--path", required=True, action="append")
+    release_group = command("release", cmd_release).add_mutually_exclusive_group(required=True)
+    release_group.add_argument("--name")
+    release_group.add_argument("--worker")
+    command("heartbeat", cmd_heartbeat)
+    command("duty", cmd_duty)
+
+    a = parser.parse_args(argv)
+    notes = os.path.realpath(a.notes)
+    try:
+        me = common.identity()
+        with common.locked(os.path.join(notes, "state", "focus.lock")):
+            a.func(a, notes, me)
+    except common.BridgeError as e:
+        out("ERROR", e)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

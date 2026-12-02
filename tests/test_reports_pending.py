@@ -1,0 +1,71 @@
+import json
+import unittest
+
+from helpers import A, B, W1, W2, ProjectCase, lines
+
+
+def listing(*rows):
+    return json.dumps([{"sessionId": s, "isRunning": running, "isArchived": False, "lastActivityAt": stamp,
+                        "name": "n", "title": "t"} for s, running, stamp in rows])
+
+
+class ReportsTest(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        self.create("web", me=A)
+        self.create("ios", me=B)
+        self.focus("own", "--worker", W1, me=A)
+        self.focus("own", "--worker", W2, me=B)
+
+    def reports(self, me, stdin):
+        return self.tool("reports.py", "--notes", self.notes, me=me, stdin=stdin)
+
+    def test_reports_keeps_other_focus_state(self):
+        both = listing((W1, False, "1"), (W2, False, "1"), ("local_stranger", False, "1"))
+        self.assertEqual([l[1] for l in lines(self.reports(A, both), "READ")], [W1])
+        self.assertEqual([l[1] for l in lines(self.reports(B, both), "READ")], [W2])
+        for me in (A, B):
+            out = self.reports(me, both)
+            self.assertIn("NO_REPORTS", out)
+            self.assertIn("SESSIONS_QUIET", out)
+
+    def test_quiet_looks_only_at_my_workers(self):
+        rows = listing((W1, False, "1"), (W2, True, "1"))
+        self.reports(A, rows)
+        self.assertIn("SESSIONS_QUIET", self.reports(A, rows))
+        self.assertNotIn("SESSIONS_QUIET", self.reports(B, rows))
+
+    def test_seen_survives_a_partial_list(self):
+        self.reports(A, listing((W1, False, "1")))
+        self.reports(A, listing())
+        self.assertIn("NO_REPORTS", self.reports(A, listing((W1, False, "1"))))
+        self.assertIn("READ", self.reports(A, listing((W1, False, "2"))))
+
+    def test_mark_seen(self):
+        self.tool("reports.py", "--notes", self.notes, "--seen", W1, me=A)
+        self.assertEqual(self.data("focus", "web-aaaa", "state", "reports-seen.json"), {W1: "seen"})
+
+
+class PendingTest(ProjectCase):
+    def pending(self, me, *args):
+        return self.tool("pending-start.py", "--notes", self.notes, *args, me=me)
+
+    def test_owner_message_leaves_other_away_on(self):
+        self.create("web", me=A)
+        self.create("ios", me=B)
+        self.pending(A, "add", "a-job", "/a.md")
+        self.pending(B, "add", "b-job", "/b.md")
+        for _ in range(2):
+            self.pending(B, "tick")
+        out = self.pending(A, "owner")
+        self.assertIn("a-job", out)
+        self.assertNotIn("b-job", out)
+        self.assertTrue(self.data("focus", "ios-bbbb", "state", "away-state.json")["on"])
+        self.assertEqual(self.data("focus", "web-aaaa", "state", "pending-starts.json")["a-job"]["checks"], 0)
+
+    def test_needs_a_focus(self):
+        self.assertIn("NOT_ATTACHED", self.tool("pending-start.py", "--notes", self.notes, "list", ok=False))
+
+
+if __name__ == "__main__":
+    unittest.main()
