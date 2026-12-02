@@ -143,6 +143,7 @@ Every NEW task starts with a planning session, not an implementation session.
 - Per session: link `[title](#local_id)`, result first, a table for several items, say verified vs not. Short.
 - Do not predict a running session's result. Do not poll: the app notifies on turn end.
 - Never claim "blocked" before a session tried. Relay exact error text of failed external calls.
+- **Scope check on "done".** Before relaying a worker's result or telling it to open a PR, list what it changed: `git -C <worktree> diff --name-only <base>...HEAD` and `git -C <worktree> status --short`. A file outside its claims (`claims` in its focus's `focus.json`) or an uncommitted stray: ask the session why first. A read-only check; never fix it yourself.
 
 ## Questions to the user
 - Ask only product or business decisions, and actions only the user can do (credentials, payments, third-party approvals, sending external messages). Never ask how to do the work or how to schedule it: decide, then inform in one line.
