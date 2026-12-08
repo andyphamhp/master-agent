@@ -4,7 +4,7 @@ import subprocess
 import sys
 import unittest
 
-from helpers import A, B, C, SKILL, W1, W2, ProjectCase, sessions
+from helpers import A, B, C, SKILL, W1, W2, ProjectCase, lines, sessions
 
 
 class JoinTest(ProjectCase):
@@ -237,3 +237,78 @@ class HeartbeatDutyTest(ProjectCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotesPathTest(ProjectCase):
+    """A relative --notes once created a second notes tree inside the checkout (the cwd)."""
+
+    def test_relative_notes_is_refused_and_creates_nothing(self):
+        self.git_init()
+        self.create("web")
+        relative = self.notes.lstrip("/")
+        before = sorted(os.listdir(self.repo))
+        for script, args in (("focus.py", ["heartbeat", "--notes", relative]),
+                             ("memory.py", ["add", "--notes", relative, "--kind", "fact", "x"]),
+                             ("sweep.py", ["--notes", relative]),
+                             ("reports.py", ["--notes", relative]),
+                             ("pending-start.py", ["--notes", relative, "list"]),
+                             ("bridge-inbox.py", ["register", "--notes", relative])):
+            r = self.run_script(script, args, cwd=self.repo, stdin="[]")
+            self.assertEqual(r.returncode, 2, script + r.stdout + r.stderr)
+            self.assertIn("absolute", r.stdout, script)
+        self.assertEqual(sorted(os.listdir(self.repo)), before)
+
+    def test_default_notes_from_worktree_cwd(self):
+        self.git_init()
+        fid = self.create("web")
+        tree = self.worktree("feat/x")
+        r = self.run_script("focus.py", ["heartbeat"], cwd=tree)
+        self.assertEqual(r.stdout.split("\t")[:2], ["HEARTBEAT", fid + "\n"], r.stdout + r.stderr)
+
+    def test_unknown_folder_is_refused_without_join(self):
+        other = os.path.join(self.repo, "elsewhere")
+        r = self.run_script("focus.py", ["heartbeat", "--notes", other])
+        self.assertIn("NOT_ATTACHED", r.stdout)
+        self.assertFalse(os.path.exists(other))
+
+
+class PruneTest(ProjectCase):
+    """Archived workers used to stay on the focus until the master removed each one by hand."""
+
+    def setUp(self):
+        super().setUp()
+        self.git_init()
+        self.fid = self.create("web")
+        self.focus("own", "--worker", W1, "--name", "one", "--pr", "7")
+        self.focus("own", "--worker", W2, "--name", "two")
+
+    def workers(self):
+        return [w["id"] for w in self.record(self.fid)["workers"]]
+
+    def test_attach_prunes_archived_workers(self):
+        out = self.focus("attach", self.fid, "--force", "--sessions", "-", me=B,
+                         stdin=sessions((W1, True), (W2, False), (A, False)))
+        self.assertEqual([l[1] for l in lines(out, "PRUNED")], [W1])
+        self.assertEqual([l[1] for l in lines(out, "WORKER")], [W2])
+        self.assertEqual([w["id"] for w in self.record(self.fid)["past_work"]], [W1])
+
+    def test_prune_uses_the_cache_a_given_list_refreshed(self):
+        self.focus("list", "--sessions", "-", stdin=sessions((W1, False), (W2, True)))
+        out = self.focus("prune")
+        self.assertEqual([l[1] for l in lines(out, "PRUNED")], [W2])
+        self.assertEqual(self.workers(), [W1])
+
+    def test_no_or_stale_cache_needs_sessions(self):
+        self.assertIn("NEED_SESSIONS", self.focus("prune", ok=False))
+        self.write(json.dumps({"at": "2020-01-01T00:00:00+00:00",
+                               "sessions": [{"sessionId": W1, "isArchived": True}]}), "state", "sessions.json")
+        self.assertIn("NEED_SESSIONS", self.focus("prune", ok=False))
+        self.assertEqual(self.workers(), [W1, W2])
+
+    def test_past_work_is_forgotten_after_14_days(self):
+        self.focus("own", "--worker", W1, "--remove")
+        rec = self.record(self.fid)
+        rec["past_work"][0]["removed"] = "2020-01-01T00:00:00+00:00"
+        self.write(json.dumps(rec), "focus", self.fid, "focus.json")
+        self.focus("prune", "--sessions", "-", stdin=sessions((W2, False)))
+        self.assertEqual(self.record(self.fid)["past_work"], [])

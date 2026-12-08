@@ -40,25 +40,36 @@ git clone https://github.com/trmquang93/master-agent ~/.claude/skills/master-age
 
 The path matters: `SKILL.md` and the Stop hook call the scripts as `~/.claude/skills/master-agent/<script>`.
 
-### Stop hook (what it does, and why it is global)
+### Hooks
 
-The inbox needs a Stop hook so a worker's turn end wakes the right master. Add to `~/.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "Stop": [
-      { "hooks": [ { "type": "command", "command": "python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook" } ] }
-    ]
-  }
-}
+```bash
+python3 -I ~/.claude/skills/master-agent/bridge.py hooks install
 ```
 
-The hook runs after **every** Claude Code session on the machine. It reads the session's id and working directory, appends one line to a local inbox file when the session belongs to a registered master, and always exits 0. It makes no network calls. It writes `~/.claude/session-bridge/bridges.json` (the registry) and files under `<repo>/.claude/session-bridge-notes/`. Remove the hook to turn the inbox off; the sweep still works.
+Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to `~/.claude/settings.json`):
+
+```json
+{ "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook" } ] } ] } }
+```
+
+`hooks install` adds separate, tagged entries to `~/.claude/settings.json` (a backup goes to `~/.claude/session-bridge/settings-backup-*.json` first; your other hooks are untouched). It refuses a `--skill-dir` without `bridge-hook.py` (default: the folder `bridge.py` was run from), and each hook command exits 0 when the script is gone, so a moved or unmounted skill folder never blocks a session. `hooks uninstall` removes only ours: byte for byte the pre-install file when nothing else changed it since, else only our entries and the containers install created. A write aborts when the file changed while it ran.
+
+| Event | Does (master sessions only) |
+| --- | --- |
+| SessionStart (startup, resume, clear, compact) | heartbeat; focus, workers, open items and next steps as context |
+| UserPromptSubmit | one-line memory reminder; warns when the watch is off with work open |
+| PreToolUse start_session | worktree start needs `Plan: <path>` or `Plan: none (<reason>)`; overlap with another claim needs a worktree; appends the worker footer (`templates/worker-footer.md`) |
+| PreToolUse Edit/Write/NotebookEdit/Bash | denies project edits, git writes (commit, push, merge, rebase, `reset --hard`, ...) and build/test commands run as a command, also behind `timeout`, `bash -c`, a full path or git's global options (not words inside a heredoc, quote or comment; `guard_bash` in `config.json` replaces the build list, an invalid one falls back to the default and `doctor` flags it). Best effort: a redirect, `tee` or `sed -i` into a project file is not caught. The master's own subagents (`agent_id` in the hook input) pass |
+| PostToolUse start/list/get/archive_session | owns started workers, caches the session list, prunes archived workers, records branch/worktree/PR, prints `READ` lines |
+| Stop (`asyncRewake`) | background waiter: drains the inbox, runs the sweep every 10 min, wakes the idle master with what to act on |
+
+**Isolation.** The hooks run for every session, but act only for a session listed in `~/.claude/session-bridge/masters.json` that still holds its focus (`bridge.py start` adds it, `bridge.py stop` removes it). Every other session: exit 0, no output, no file read beyond that index (~25 ms). Off switches: `BRIDGE_HOOKS=off`, or the file `~/.claude/session-bridge/hooks-off`. Guards deny by default; `BRIDGE_GUARDS=warn` or the file `~/.claude/session-bridge/guards-warn` turns them into warnings.
+
+The inbox Stop hook (`bridge-inbox.py hook`) runs after **every** session, appends one line to a local inbox file when the session belongs to a registered master, and always exits 0. No hook makes network calls.
 
 ## Use
 
-Say "act as the master agent" (or run `/master-agent`) in a session. The session joins a focus, reads the notes, arms the watch, and from then on starts planning sessions for new tasks and relays between you and its workers.
+Say "act as the master agent" (or run `/master-agent`) in a session. It runs `bridge.py start`, reads the notes, and from then on starts planning sessions for new tasks and relays between you and its workers. `bridge.py stop` ends it; `bridge.py doctor` checks every moving part.
 
 Project-specific rules (PR flow, plan format, review bot, CD command) go in `<repo>/.claude/session-bridge-notes/notes.md` and `config.json`, not in the skill.
 
@@ -67,6 +78,30 @@ Example project rule, a done-check for projects whose workers run in their own w
 | Rule | Check |
 | --- | --- |
 | Scope check when a worker reports done | `git -C <worktree> diff --name-only <base>...HEAD` and `git -C <worktree> status --short`. A changed file outside the worker's claimed paths (`focus.py claim` keeps them in `<N>/focus/<id>/focus.json` under `claims`, each `{name, worker, paths}`), or an uncommitted stray file: ask the session why before relaying the result or asking for a PR |
+
+### Notes folder
+
+| Path in `.claude/session-bridge-notes/` | Holds | Written by |
+| --- | --- | --- |
+| `notes.md` | shared memory: rules, facts, decisions; `## Log` keeps the newest 30 entries, older ones go to `archive/notes-log-<month>.md` | `memory.py` |
+| `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash` | first start; then by hand |
+| `focus/<id>/focus.json` | the focus: session, workers, claims, past work (archived workers kept 14 days) | scripts and hooks |
+| `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |
+| `focus/<id>/briefs/`, `agents/` | briefs and plans; worker question files | master, workers |
+| `state/sessions.json` | session list cache (fresh 10 min) | PostToolUse hook |
+
+`bridge.py start` adds the folder to `.git/info/exclude` when git does not ignore it yet (no `.git` in the project: it says `EXCLUDE_SKIPPED` and writes nothing). A project without git still works: pass `--notes <project>/.claude/session-bridge-notes`, the only path form `start` creates.
+
+### Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Nothing happens after a start | `bridge.py doctor`: every line should be `OK` |
+| A hook blocks normal work | `touch ~/.claude/session-bridge/guards-warn` (warn only) or `.../hooks-off` (all off) |
+| `ERROR NOT_ATTACHED: not a notes folder` | run `bridge.py start` from inside the project, or pass `--notes <project>/.claude/session-bridge-notes` (absolute; the only form a new notes folder is created at) |
+| `NEED_SESSIONS` | call List sessions once: the hook caches it |
+| Auto mode: "a hook changed this call's input" on a start | expected once per start (the footer was added): resend the call with exactly the input it quotes |
+| Watch silent | `bridge.py doctor` (watch, waiter); in a harness without async Stop hooks run `bridge-inbox.py watch` as a background process |
 
 ## Away mode
 
