@@ -169,6 +169,7 @@ Every NEW task starts with a planning session, not an implementation session.
 - Per session: link `[title](#local_id)`, result first, a table for several items, say verified vs not. Short.
 - Do not predict a running session's result. Do not poll: the app notifies on turn end.
 - Never claim "blocked" before a session tried. Relay exact error text of failed external calls.
+- **Project done-checks.** Before relaying a worker's result or telling it to open a PR, run the checks `notes.md` lists for a finished worker (see `README.md` for an example). Read-only; never fix what one finds yourself: ask the session why.
 
 ## Context budget
 A master runs for hours and relays many sessions. Its state lives in the notes and open items, not in the conversation: spend context on decisions, not on reading.
