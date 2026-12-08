@@ -62,6 +62,12 @@ Say "act as the master agent" (or run `/master-agent`) in a session. The session
 
 Project-specific rules (PR flow, plan format, review bot, CD command) go in `<repo>/.claude/session-bridge-notes/notes.md` and `config.json`, not in the skill.
 
+Example project rule, a done-check for projects whose workers run in their own worktrees with claims (in a shared checkout it adds nothing):
+
+| Rule | Check |
+| --- | --- |
+| Scope check when a worker reports done | `git -C <worktree> diff --name-only <base>...HEAD` and `git -C <worktree> status --short`. A changed file outside the worker's claimed paths (`focus.py claim` keeps them in `<N>/focus/<id>/focus.json` under `claims`, each `{name, worker, paths}`), or an uncommitted stray file: ask the session why before relaying the result or asking for a PR |
+
 ## Away mode
 
 Optional and opt-in. The app refuses to start a session on a turn you did not write. Away mode never works around that: a refused start waits for you, and only if you enabled Away mode does the master start a background subagent for it instead. Leave it off if you do not want unattended work.
